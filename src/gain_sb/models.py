@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from enum import Enum
 
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 _PHONE_PATTERN = re.compile(r"^[+\d][\d\s\-()]{4,24}$")
 _EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
@@ -30,6 +30,25 @@ class RiskLevel(str, Enum):
     LOW = "low"
     MEDIUM = "medium"
     HIGH = "high"
+
+
+RISK_PRIORITY: dict[RiskLevel, int] = {
+    RiskLevel.HIGH: 0,
+    RiskLevel.MEDIUM: 1,
+    RiskLevel.LOW: 2,
+    RiskLevel.INFO: 3,
+}
+
+
+class CollectorStatus(str, Enum):
+    """Execution outcome status for an individual collector run."""
+
+    OK = "ok"
+    NO_FINDINGS = "no_findings"
+    SKIPPED_MISSING_KEY = "skipped_missing_key"
+    SKIPPED_MISSING_INPUT = "skipped_missing_input"
+    RATE_LIMITED = "rate_limited"
+    ERROR = "error"
 
 
 def _mask_token(value: str) -> str:
@@ -155,7 +174,7 @@ class AuditTarget(BaseModel):
 
 
 class ExposureFinding(BaseModel):
-    """Structured output record from an offline or passive self-audit check."""
+    """Structured output record from an offline, passive, or API audit check."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -166,3 +185,30 @@ class ExposureFinding(BaseModel):
     detail: str
     reference_url: str | None = None
     risk_level: RiskLevel = RiskLevel.INFO
+    source_name: str = ""
+    exposed_fields: list[str] = Field(default_factory=list)
+    observed_at: str | None = None
+
+
+class CollectorRunResult(BaseModel):
+    """Execution receipt and findings produced by one collector."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    collector_name: str
+    region: ExposureRegion
+    status: CollectorStatus
+    duration_ms: float
+    findings: list[ExposureFinding] = Field(default_factory=list)
+    message: str = ""
+
+
+class ScanReport(BaseModel):
+    """Aggregated, deduplicated, and risk-sorted report from ScanEngine."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    target_masked: str
+    generated_at: str
+    results: list[CollectorRunResult] = Field(default_factory=list)
+    findings: list[ExposureFinding] = Field(default_factory=list)

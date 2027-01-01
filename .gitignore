@@ -35,6 +35,7 @@ data/
 reports/
 .env
 .env.*
+!.env.example
 *.local.json
 *.local.*
 *.db

@@ -8,14 +8,17 @@
 - **纯本地与被动模式**：不接入任何泄露库或社工库接口，不包含第三方站点爬虫或反爬绕过逻辑，运行期零自动外发抓取。
 - **零真实隐私示例**：仓库源码、配置与测试用例仅使用虚构占位数据（如 `+8613800138000`、`alice@example.com`、`test@example.com`、`demo_user`）。
 
-## 模块结构（Wave 1）
+## 模块结构（Wave 1 & Wave 2 / v0.2.0）
 
-- `src/gain_sb/models.py`：基于 Pydantic v2 的 `AuditTarget`（基础格式校验与 `masked_summary()` 脱敏输出）与 `ExposureFinding`（`domestic` / `overseas` / `global` 区域枚举与风险级别）。
-- `src/gain_sb/modules/phone_meta.py`：基于 `phonenumbers` 的纯离线手机号元数据解析（有效性校验、E.164 标准化、国家/地区码、归属地、运营商、号码类型）。
-- `src/gain_sb/modules/dork_builder.py`：仅生成合规、可点击人工核验的公开检索 URL：
-  - **境内公开面**：百度精确检索及公开文档（`filetype:pdf` / `filetype:doc`）检索链接。
-  - **境外公开面**：Google、Bing、GitHub Code 与 GitHub Commit 检索链接。
-- `src/gain_sb/cli.py`：基于 `typer` + `rich` 提供 `gain-sb info` 与 `gain-sb quick-check` 命令，并支持 `--out` 导出脱敏后的本地 Markdown 报告至 `reports/`。
+- `src/gain_sb/config.py`：基于 Pydantic v2 + `python-dotenv` 的 `Settings` 与 `mask_secret()` 密钥脱敏工具。
+- `src/gain_sb/models.py`：`AuditTarget`（基础格式校验与 `masked_summary()`）、强溯源 `ExposureFinding`（含 `source_name`、`exposed_fields`、`observed_at`）、`CollectorStatus`、`CollectorRunResult` 与 `ScanReport`。
+- `src/gain_sb/modules/phone_meta.py`：纯离线手机号元数据解析。
+- `src/gain_sb/modules/dork_builder.py`：境内（百度）与境外（Google/Bing/GitHub）被动检索 URL 构造。
+- `src/gain_sb/engine.py`：异步并发 `ScanEngine`（`asyncio.Semaphore` 限流、异常隔离、按 `(source_name, reference_url, title)` 去重及风险排序）。
+- `src/gain_sb/collectors/`：9 个境内外官方公开 API 采集器插件：
+  - 免 Key 源：`xposedornot`、`hudsonrock`、`leakcheck_public`、`github_footprint`（可选 `GITHUB_TOKEN`）、`identity_profiles`（Gravatar / Keybase / OpenPGP）。
+  - 需 Key 源：`hibp`（`HIBP_API_KEY`）、`search_serper`（`SERPER_API_KEY`）、`search_serpapi`（`SERPAPI_API_KEY`，百度境内）、`search_bocha`（`BOCHA_API_KEY`，博查中文境内）。
+- `src/gain_sb/cli.py`：提供 `info`、`quick-check`、`config-check`、`scan` 与 `check-password`（HIBP k-Anonymity，仅上传 SHA-1 前 5 位）。
 
 ## 后续模块规划
 
@@ -41,13 +44,20 @@ uv pip install --python .venv/bin/python -e ".[dev]"
 
 ## CLI 使用示例（虚构占位数据）
 
+配置可选 API Key（先复制模板为本地 `.env`，真实 `.env` 已被 `.gitignore` 忽略）：
+
+```bash
+cp .env.example .env
+gain-sb config-check
+```
+
 查看环境与合规声明：
 
 ```bash
 gain-sb info
 ```
 
-执行一次快速自检并按境内/境外分类输出终端表格：
+执行一次快速离线自检：
 
 ```bash
 gain-sb quick-check \
@@ -56,19 +66,23 @@ gain-sb quick-check \
   --username "demo_user"
 ```
 
-将结果导出为本地 Markdown 报告（相对路径默认写入 `reports/`）：
+执行异步并发综合扫描（支持 `--only` / `--exclude` / `--no-include-passive` / `--out`）：
 
 ```bash
-gain-sb quick-check \
-  --name "测试用户" \
+gain-sb scan \
   --phone "+8613800138000" \
   --email "test@example.com" \
   --username "demo_user" \
-  --domain "example.com" \
   --out reports/self_check.md
 ```
 
-运行单元测试：
+使用 HIBP k-Anonymity 安全检测密码泄露次数（仅发送 SHA-1 前 5 位，不落盘、不回显）：
+
+```bash
+gain-sb check-password
+```
+
+运行全部离线确定性单元测试：
 
 ```bash
 pytest -v
