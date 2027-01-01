@@ -7,6 +7,7 @@ import httpx
 from gain_sb.collectors.base import BaseCollector
 from gain_sb.config import Settings
 from gain_sb.models import AuditTarget, ExposureFinding, ExposureRegion, RiskLevel
+from gain_sb.modules.phone_variants import expand_phone_variants
 
 _API_URL = "https://api.dehashed.com/v2/search"
 _MAX_QUERIES = 3
@@ -27,7 +28,13 @@ def _build_queries(target: AuditTarget) -> list[str]:
     if target.email:
         queries.append(f'email:"{target.email}"')
     if target.phone:
-        queries.append(f'phone:"{target.phone}"')
+        pv = expand_phone_variants(target.phone)
+        if pv.e164_digits and pv.e164_digits != pv.national_digits:
+            queries.append(
+                f'phone:"{pv.national_digits}" OR phone:"{pv.e164_digits}"'
+            )
+        else:
+            queries.append(f'phone:"{pv.national_digits}"')
     if target.username:
         queries.append(f'username:"{target.username}"')
     if target.name:

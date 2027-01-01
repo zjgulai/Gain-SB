@@ -136,12 +136,16 @@ class ScanEngine:
             )
         else:
             headers = {"User-Agent": f"Gain-SB/{__version__}"}
-            async with httpx.AsyncClient(
-                timeout=self.settings.timeout,
-                headers=headers,
-                transport=self.transport,
-                follow_redirects=True,
-            ) as managed_client:
+            client_kwargs: dict[str, object] = {
+                "timeout": self.settings.timeout,
+                "headers": headers,
+                "transport": self.transport,
+                "trust_env": self.transport is None,
+                "follow_redirects": True,
+            }
+            if self.transport is None and self.settings.gain_sb_proxy:
+                client_kwargs["proxy"] = self.settings.gain_sb_proxy
+            async with httpx.AsyncClient(**client_kwargs) as managed_client:  # type: ignore[arg-type]
                 results = list(
                     await asyncio.gather(
                         *(_execute_one(c, managed_client) for c in selected)

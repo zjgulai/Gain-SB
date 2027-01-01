@@ -23,7 +23,7 @@ runner = CliRunner()
 
 
 def test_version_constant() -> None:
-    assert __version__ == "1.0.0"
+    assert __version__ == "1.1.0"
 
 
 def test_gitignore_enforces_privacy_isolation() -> None:
@@ -195,7 +195,7 @@ def test_build_passive_dorks_domestic_and_overseas_urls_encoded() -> None:
 def test_cli_info_command() -> None:
     result = runner.invoke(app, ["info"])
     assert result.exit_code == 0
-    assert "1.0.0" in result.stdout
+    assert "1.1.0" in result.stdout
     assert "合规" in result.stdout
 
 

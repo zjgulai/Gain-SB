@@ -6,6 +6,7 @@ import os
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from dotenv import dotenv_values
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -34,6 +35,7 @@ ENV_TO_FIELD: dict[str, str] = {
     "MAIGRET_TIMEOUT": "maigret_timeout",
     "GAIN_SB_TIMEOUT": "timeout",
     "GAIN_SB_CONCURRENCY": "concurrency",
+    "GAIN_SB_PROXY": "gain_sb_proxy",
 }
 
 _OPTIONAL_STR_FIELDS = (
@@ -52,6 +54,7 @@ _OPTIONAL_STR_FIELDS = (
     "imap_host",
     "imap_user",
     "imap_password",
+    "gain_sb_proxy",
 )
 
 _DEFAULTED_ENV_FIELDS = {
@@ -74,6 +77,26 @@ def mask_secret(value: str | None) -> str:
     if len(cleaned) <= 4:
         return "Configured (****)"
     return f"Configured (****{cleaned[-4:]})"
+
+
+def mask_proxy_url(proxy_url: str | None) -> str:
+    """Return a safe proxy display string with credentials redacted."""
+    if proxy_url is None:
+        return "Not Set"
+    cleaned = proxy_url.strip()
+    if not cleaned:
+        return "Not Set"
+    parts = urlsplit(cleaned)
+    if not parts.scheme or not parts.hostname:
+        return "Configured (****)"
+    host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
+    try:
+        port_str = f":{parts.port}" if parts.port is not None else ""
+    except ValueError:
+        return "Configured (****)"
+    if parts.username is not None or parts.password is not None:
+        return f"{parts.scheme}://****@{host}{port_str}"
+    return f"{parts.scheme}://{host}{port_str}"
 
 
 class Settings(BaseModel):
@@ -102,6 +125,7 @@ class Settings(BaseModel):
     maigret_timeout: int = Field(default=10, ge=1, le=120)
     timeout: float = Field(default=15.0, gt=0.0, le=120.0)
     concurrency: int = Field(default=6, ge=1, le=32)
+    gain_sb_proxy: str | None = None
 
     def __init__(
         self,

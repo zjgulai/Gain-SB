@@ -7,6 +7,7 @@ import httpx
 from gain_sb.collectors.base import BaseCollector
 from gain_sb.config import Settings
 from gain_sb.models import AuditTarget, ExposureFinding, ExposureRegion, RiskLevel
+from gain_sb.modules.phone_variants import expand_phone_variants
 
 _API_URL = "https://google.serper.dev/search"
 _MAX_QUERIES = 4
@@ -15,7 +16,34 @@ _MAX_QUERIES = 4
 def _build_queries(target: AuditTarget) -> list[tuple[str, list[str]]]:
     queries: list[tuple[str, list[str]]] = []
     if target.name and target.phone:
-        queries.append((f'"{target.name}" "{target.phone}"', ["name", "phone"]))
+        pv = expand_phone_variants(target.phone)
+        queries.append((f'"{target.name}" "{pv.national_digits}"', ["name", "phone"]))
+        queries.append(
+            (f'"{pv.national_digits}" OR "{pv.hyphen_format}"', ["phone"])
+        )
+        queries.append(
+            (
+                f'"{target.name}" "{pv.national_digits}" filetype:pdf',
+                ["name", "phone", "public_document"],
+            )
+        )
+        if target.email:
+            queries.append((f'"{target.email}"', ["email"]))
+        elif target.username:
+            queries.append((f'"{target.username}"', ["username"]))
+        elif target.domain:
+            queries.append((f"site:{target.domain}", ["domain"]))
+        else:
+            queries.append(
+                (f'"{target.name}" filetype:pdf', ["name", "public_document"])
+            )
+        return queries[:_MAX_QUERIES]
+
+    if target.phone:
+        pv = expand_phone_variants(target.phone)
+        queries.append(
+            (f'"{pv.national_digits}" OR "{pv.hyphen_format}"', ["phone"])
+        )
     if target.email:
         queries.append((f'"{target.email}"', ["email"]))
     if target.name:
@@ -24,8 +52,6 @@ def _build_queries(target: AuditTarget) -> list[tuple[str, list[str]]]:
         queries.append((f'"{target.username}"', ["username"]))
     if target.domain:
         queries.append((f"site:{target.domain}", ["domain"]))
-    if not queries and target.phone:
-        queries.append((f'"{target.phone}"', ["phone"]))
     return queries[:_MAX_QUERIES]
 
 

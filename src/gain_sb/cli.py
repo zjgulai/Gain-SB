@@ -7,6 +7,8 @@ import imaplib
 import json
 import os
 import platform
+import shutil
+import webbrowser
 from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
@@ -28,15 +30,18 @@ from gain_sb.importers import (
     create_local_templates,
     load_manual_receipts,
     load_profile,
+    write_profile_json,
 )
 from gain_sb.models import (
     AuditTarget,
+    CollectorStatus,
     ExposureFinding,
     ExposureRegion,
     RegisteredService,
     RemediationStatus,
     ScanReport,
 )
+from gain_sb.modules.doctor import probe_live_endpoints, run_offline_checks
 from gain_sb.modules.dork_builder import build_passive_dorks
 from gain_sb.modules.imap_audit import (
     audit_mailbox_registrations,
@@ -206,8 +211,14 @@ def _build_http_client(settings: Settings) -> httpx.AsyncClient:
     return httpx.AsyncClient(
         timeout=settings.timeout,
         headers={"User-Agent": f"Gain-SB/{__version__}"},
+        proxy=settings.gain_sb_proxy,
+        trust_env=True,
         follow_redirects=True,
     )
+
+
+def _get_doctor_transport() -> httpx.AsyncBaseTransport | None:
+    return None
 
 
 def _get_imap_factory() -> Callable[[str, int], Any]:
@@ -371,6 +382,122 @@ def init_local(
             console.print(f"[green]已创建/更新：[/green]{path}")
         else:
             console.print(f"[cyan]已保留现有文件：[/cyan]{path}")
+
+
+@app.command("setup")
+def setup(
+    data_dir: Annotated[
+        Path | None,
+        typer.Option("--data-dir", help="本地档案写入目录（默认读取 GAIN_SB_DATA_DIR 或 data/）"),
+    ] = None,
+) -> None:
+    """交互式准备本地实测档案与 .env，避免个人标识残留于命令行历史。"""
+    console = Console(width=120)
+    target_dir = data_dir if data_dir is not None else _default_data_dir()
+
+    env_path = Path(".env")
+    env_example = Path(".env.example")
+    if not env_path.exists() and env_example.is_file():
+        should_copy = typer.confirm(
+            "未检测到本地 .env，是否从 .env.example 复制创建？",
+            default=True,
+        )
+        if should_copy:
+            shutil.copyfile(env_example, env_path)
+            console.print(f"[green]已创建本地配置：[/green]{env_path}")
+
+    console.print("[bold cyan]请按提示输入待自检标识（可留空回车跳过）：[/bold cyan]")
+    name_in = typer.prompt("姓名（可选）", default="", show_default=False)
+    phone_in = typer.prompt("手机号（如 +8613800138000，可选）", default="", show_default=False)
+    email_in = typer.prompt("常用邮箱（可选）", default="", show_default=False)
+    username_in = typer.prompt("常用网名/账号（可选）", default="", show_default=False)
+    domain_in = typer.prompt("自有域名（可选）", default="", show_default=False)
+    ip_in = typer.prompt("自有公网 IP（可选）", default="", show_default=False)
+
+    try:
+        target = AuditTarget(
+            name=name_in,
+            phone=phone_in,
+            email=email_in,
+            username=username_in,
+            domain=domain_in,
+            ip=ip_in,
+        )
+    except ValidationError as exc:
+        console.print("[bold red]输入校验失败：[/bold red]")
+        for err in exc.errors():
+            field = ".".join(str(part) for part in err["loc"])
+            console.print(f"- {field}: {err['msg']}")
+        raise typer.Exit(code=2) from exc
+
+    paths = write_profile_json(target_dir, target)
+    profile_path = paths["profile"]
+    console.print(
+        Panel(
+            f"已写入：{profile_path}（脱敏目标：{target.masked_summary()}）\n"
+            f"人工回执模板：{paths['manual_receipts']}（未覆盖已有内容）\n\n"
+            "下一步可直接运行：\n"
+            f"gain-sb scan --profile {profile_path} --all-formats --open",
+            title="Gain-SB 本地实测向导完成",
+            border_style="green",
+        )
+    )
+
+
+@app.command("doctor")
+def doctor(
+    live: Annotated[
+        bool,
+        typer.Option("--live/--no-live", help="是否并发探测境内外公开根端点连通性与延迟（零个人数据）"),
+    ] = False,
+) -> None:
+    """检查本地运行环境、密钥就绪度、代理配置与可选在线连通性。"""
+    console = Console(width=140)
+    settings = _load_settings()
+    report = run_offline_checks(settings, data_dir=_default_data_dir())
+
+    env_table = Table(
+        title=f"Gain-SB v{report.version} 环境与配置体检",
+        show_header=True,
+        show_lines=True,
+        header_style="bold cyan",
+        expand=True,
+    )
+    env_table.add_column("检查项", no_wrap=True)
+    env_table.add_column("状态", no_wrap=True)
+    env_table.add_column("详情", ratio=1, overflow="fold")
+    for item in report.items:
+        env_table.add_row(item.name, item.status, item.detail)
+    console.print(env_table)
+
+    if live:
+        results = asyncio.run(
+            probe_live_endpoints(settings, transport=_get_doctor_transport())
+        )
+        probe_table = Table(
+            title="境内外公开端点连通性探测（零个人数据）",
+            show_header=True,
+            show_lines=True,
+            header_style="bold magenta",
+            expand=True,
+        )
+        probe_table.add_column("区域", no_wrap=True)
+        probe_table.add_column("端点", ratio=1, overflow="fold")
+        probe_table.add_column("状态码/结果", no_wrap=True)
+        probe_table.add_column("延迟 (ms)", justify="right", no_wrap=True)
+        for res in results:
+            status_text = (
+                f"HTTP {res.status_code}"
+                if res.status_code is not None
+                else f"失败 ({res.error})"
+            )
+            probe_table.add_row(
+                res.region,
+                res.url,
+                status_text,
+                f"{res.latency_ms:.1f}",
+            )
+        console.print(probe_table)
 
 
 @app.command("quick-check")
@@ -569,6 +696,10 @@ def scan(
         bool,
         typer.Option("--all-formats", help="同时导出 .md、.html 和 .json 三种格式报告"),
     ] = False,
+    open_browser: Annotated[
+        bool,
+        typer.Option("--open/--no-open", help="若生成了 HTML 报告，完成后自动在本地浏览器打开"),
+    ] = False,
 ) -> None:
     """并发调度官方公开 API 采集器，输出状态回执与境内外风险汇总报告。"""
     console = Console(width=140)
@@ -692,6 +823,7 @@ def scan(
         all_formats=all_formats,
         html=html,
     )
+    html_path_saved: Path | None = None
     for fmt, target_path in output_targets:
         target_path.parent.mkdir(parents=True, exist_ok=True)
         content = _render_report_content(
@@ -703,6 +835,33 @@ def scan(
         )
         target_path.write_text(content, encoding="utf-8")
         console.print(f"[green]报告已保存 ({fmt})：[/green]{target_path}")
+        if fmt == "html":
+            html_path_saved = target_path
+
+    if open_browser and html_path_saved is not None:
+        webbrowser.open(html_path_saved.resolve().as_uri())
+
+    if target.email is None or target.username is None:
+        missing_labels = []
+        if target.email is None:
+            missing_labels.append("邮箱 (--email)")
+        if target.username is None:
+            missing_labels.append("网名 (--username)")
+        skipped_input_count = sum(
+            1
+            for item in report.results
+            if item.status == CollectorStatus.SKIPPED_MISSING_INPUT
+        )
+        console.print(
+            Panel(
+                f"当前目标缺少 {'、'.join(missing_labels)}，本次共跳过 {skipped_input_count} 个需额外标识的采集器。\n"
+                "深化建议：\n"
+                "1) 在本地档案 data/profile.local.json 中补充 email/username 后重新运行 scan；\n"
+                "2) 或先运行 gain-sb imap-audit 从本地邮箱只读还原隐形注册账号与历史泄露交集。",
+                title="智能标识扩展提示 (Pivot Hints)",
+                border_style="yellow",
+            )
+        )
 
 
 @app.command("check-password")

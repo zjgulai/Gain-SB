@@ -155,6 +155,17 @@ def create_local_templates(data_dir: Path, force: bool = False) -> dict[str, Pat
     }
 
 
+def write_profile_json(data_dir: Path, target: AuditTarget) -> dict[str, Path]:
+    """Write validated profile.local.json and keep existing manual receipts intact."""
+    paths = create_local_templates(data_dir, force=False)
+    payload = _build_profile_template()
+    for field in _PROFILE_FIELDS:
+        value = getattr(target, field)
+        payload[field] = value if value is not None else ""
+    _write_json(paths["profile"], payload)
+    return paths
+
+
 def load_profile(path: Path) -> AuditTarget:
     """Load and validate an AuditTarget from a local profile JSON file."""
     raw = _read_json_dict(path)

@@ -1,6 +1,6 @@
 # Gain-SB
 
-个人公开暴露面合规自检工具（v1.0.0）——从离线元数据解析、正规公开 API 并发采集、本地只读邮箱审计，到 SQLite 历史留痕、差异对比、处置跟踪与 100% 离线单文件 HTML 报告的完整合规闭环。
+个人公开暴露面合规自检工具（v1.1.0）——从离线元数据解析、手机号多格式变体展开、代理体检与正规公开 API 并发采集、本地只读邮箱审计，到 SQLite 历史留痕、差异对比、处置跟踪与 100% 离线单文件 HTML 报告的完整合规闭环。
 
 ## 项目定位与合规声明
 
@@ -15,15 +15,17 @@
 
 ### 核心底座
 
-- `src/gain_sb/config.py`：基于 Pydantic v2 与 `python-dotenv` 的 `Settings` 配置加载器及 `mask_secret()` 密钥脱敏工具。
+- `src/gain_sb/config.py`：基于 Pydantic v2 与 `python-dotenv` 的 `Settings` 配置加载器（支持 `GAIN_SB_PROXY`）、`mask_secret()` 与 `mask_proxy_url()` 脱敏工具。
 - `src/gain_sb/models.py`：`AuditTarget`（支持 `name` / `phone` / `email` / `username` / `domain` / `ip` 校验与脱敏）、`ExposureFinding`（含确定性 16 位哈希 `stable_key()`）、`RemediationStatus`（`open` / `in_progress` / `mitigated` / `false_positive`）、`CollectorStatus`、`CollectorRunResult`、`ScanReport`、`RegisteredService`、`RunSummary` 与 `RunDiff`。
-- `src/gain_sb/engine.py`：异步并发 `ScanEngine`（`asyncio.Semaphore` 并发限流、单采集器异常隔离、按 `(source_name, reference_url, title)` 去重并按风险优先级排序）。
-- `src/gain_sb/cli.py`：基于 Typer + Rich 的命令行入口 `gain-sb`。
+- `src/gain_sb/engine.py`：异步并发 `ScanEngine`（`asyncio.Semaphore` 并发限流、支持 `GAIN_SB_PROXY` 与 `trust_env=True`、单采集器异常隔离、按 `(source_name, reference_url, title)` 去重并按风险优先级排序）。
+- `src/gain_sb/cli.py`：基于 Typer + Rich 的命令行入口 `gain-sb`（v1.1.0 新增 `setup`、`doctor` 与 `scan --open` / Pivot Hints）。
 
-### Wave 1：纯离线解析与被动链接模块
+### Wave 1 & Wave 5：纯离线解析、变体展开、环境体检与被动链接模块
 
 - `src/gain_sb/modules/phone_meta.py`：基于 `phonenumbers` 的纯离线手机号段、归属地、运营商与类型解析（零网络请求）。
-- `src/gain_sb/modules/dork_builder.py`：境内（百度）与境外（Google / Bing / GitHub）被动检索 URL 构造器，仅供本人在浏览器人工核验。
+- `src/gain_sb/modules/phone_variants.py`：纯离线展开手机号 E.164 / 去加号纯数字 / 11 位本地号 / 短横分隔 / 空格分隔变体，提升「姓名 + 手机号」召回率。
+- `src/gain_sb/modules/dork_builder.py`：境内（百度）与境外（Google / Bing / GitHub）被动检索 URL 构造器，含 `name + phone` 复合 Dork、Excel 表格排查及 Google「关于你的搜索结果」/ 国家企业信用信息公示系统直达入口。
+- `src/gain_sb/modules/doctor.py`：离线环境/代理体检与可选 `--live` 境内外公开根端点延迟探测（零个人数据）。
 - `src/gain_sb/modules/imap_audit.py`：本地只读邮箱「隐形账号」审计器，强制 `readonly=True`，仅使用 `BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)]` 读取邮件头，支持与已知泄露域名做本地交叉标红。
 
 ### Wave 2 & Wave 3：16 个内置采集器
@@ -77,6 +79,31 @@ uv pip install --python .venv/bin/python -e ".[dev]"
 ```bash
 pip install -e ".[osint]"
 ```
+
+## 「仅姓名 + 手机号」快速本地实测闭环（v1.1.0 推荐）
+
+1. **交互式准备本地档案与 `.env`**（避免真实姓名/手机号残留于终端历史）：
+
+```bash
+gain-sb setup
+```
+
+2. **执行环境与代理体检**（可选加 `--live` 探测境内外公开端点连通性与延迟，零个人数据）：
+
+```bash
+gain-sb doctor
+gain-sb doctor --live
+```
+
+如海外接口超时，可在本地 `.env` 中设置 `GAIN_SB_PROXY=http://127.0.0.1:7890`（未设置时自动沿用系统环境变量 `trust_env=True`）。
+
+3. **一键扫描并自动在浏览器打开离线 HTML 报告**：
+
+```bash
+gain-sb scan --profile data/profile.local.json --all-formats --open
+```
+
+`--all-formats` 会同时导出 `reports/{run_id}.{md,html,json}`，并自动展开手机号多格式变体（`13800138000` / `138-0013-8000` / `8613800138000`）提升检索与 DeHashed 召回率；若缺少邮箱或网名，终端末尾会给出 Pivot Hints 深化提示。
 
 ## 标准端到端工作流（1 – 9 步）
 
