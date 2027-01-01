@@ -1,0 +1,45 @@
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Build & packaging outputs
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# Test, lint, and coverage artifacts
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+env/
+
+# IDE & OS metadata
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+
+# Privacy isolation (personal inputs, caches, local databases, and reports)
+data/
+reports/
+.env
+.env.*
+*.local.json
+*.local.*
+*.db
+*.sqlite
+*.sqlite*
+
+# Local scratch / screenshots (never push to GitHub)
+gsb/
