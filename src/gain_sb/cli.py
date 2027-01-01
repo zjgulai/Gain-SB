@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import imaplib
 import json
+import os
 import platform
 from collections.abc import Callable
 from datetime import datetime, timezone
@@ -23,11 +24,17 @@ from gain_sb.collectors import build_default_collectors
 from gain_sb.collectors.hibp import check_password_pwned
 from gain_sb.config import Settings, mask_secret
 from gain_sb.engine import ScanEngine
+from gain_sb.importers import (
+    create_local_templates,
+    load_manual_receipts,
+    load_profile,
+)
 from gain_sb.models import (
     AuditTarget,
     ExposureFinding,
     ExposureRegion,
     RegisteredService,
+    RemediationStatus,
     ScanReport,
 )
 from gain_sb.modules.dork_builder import build_passive_dorks
@@ -36,6 +43,12 @@ from gain_sb.modules.imap_audit import (
     cross_check_breached_domains,
 )
 from gain_sb.modules.phone_meta import analyze_phone
+from gain_sb.reporter import (
+    render_html_report,
+    render_json_report,
+    render_markdown_report,
+)
+from gain_sb.storage import AuditStore
 
 app = typer.Typer(
     help="Gain-SB: 个人公开暴露面合规自检工具（纯本地解析 + 被动检索链接）",
@@ -55,6 +68,14 @@ _REGION_MD_HEADERS: dict[ExposureRegion, str] = {
 }
 
 
+def _default_data_dir() -> Path:
+    return Path(os.environ.get("GAIN_SB_DATA_DIR", "data"))
+
+
+def _resolve_db_path(db: Path | None) -> Path:
+    return db if db is not None else _default_data_dir() / "gain_sb.db"
+
+
 def _resolve_report_path(out: Path) -> Path:
     """Keep relative output paths inside the gitignored reports/ directory."""
     if out.is_absolute():
@@ -62,6 +83,111 @@ def _resolve_report_path(out: Path) -> Path:
     if out.parts and out.parts[0] == "reports":
         return out
     return Path("reports") / out.name
+
+
+def _format_from_suffix(path: Path) -> str:
+    suffix = path.suffix.lower()
+    if suffix == ".html":
+        return "html"
+    if suffix == ".json":
+        return "json"
+    return "md"
+
+
+def _plan_scan_outputs(
+    out: Path | None,
+    *,
+    file_stem: str,
+    all_formats: bool,
+    html: Path | None,
+) -> list[tuple[str, Path]]:
+    if all_formats:
+        if out is None:
+            base_dir = Path("reports")
+            targets = [
+                (fmt, base_dir / f"{file_stem}.{fmt}")
+                for fmt in ("md", "html", "json")
+            ]
+        else:
+            resolved = _resolve_report_path(out)
+            if resolved.is_dir() or not resolved.suffix:
+                targets = [
+                    (fmt, resolved / f"{file_stem}.{fmt}")
+                    for fmt in ("md", "html", "json")
+                ]
+            else:
+                targets = [
+                    (fmt, resolved.with_suffix(f".{fmt}"))
+                    for fmt in ("md", "html", "json")
+                ]
+    elif out is None:
+        targets = [("md", Path("reports") / f"{file_stem}.md")]
+    else:
+        resolved = _resolve_report_path(out)
+        targets = [(_format_from_suffix(resolved), resolved)]
+
+    if html is not None:
+        resolved_html = _resolve_report_path(html)
+        if all(existing_path != resolved_html for _, existing_path in targets):
+            targets.append(("html", resolved_html))
+    return targets
+
+
+def _render_report_content(
+    fmt: str,
+    report: ScanReport,
+    *,
+    run_id: str | None,
+    finding_states: dict[str, tuple[str, str]],
+    imap_services: list[RegisteredService],
+) -> str:
+    if fmt == "html":
+        return render_html_report(
+            report,
+            run_id=run_id,
+            finding_states=finding_states,
+            imap_services=imap_services,
+        )
+    if fmt == "json":
+        return render_json_report(
+            report,
+            run_id=run_id,
+            finding_states=finding_states,
+            imap_services=imap_services,
+        )
+    return render_markdown_report(
+        report,
+        run_id=run_id,
+        finding_states=finding_states,
+        imap_services=imap_services,
+    )
+
+
+def _render_diff_table(
+    console: Console, title: str, findings: list[ExposureFinding], header_style: str
+) -> None:
+    if not findings:
+        console.print(f"{title}：无")
+        return
+    table = Table(
+        title=f"{title}（{len(findings)} 条）",
+        show_header=True,
+        show_lines=True,
+        header_style=header_style,
+        expand=True,
+    )
+    table.add_column("风险等级", no_wrap=True)
+    table.add_column("来源", overflow="fold")
+    table.add_column("标题", ratio=1, overflow="fold")
+    table.add_column("finding_key", no_wrap=True)
+    for item in findings:
+        table.add_row(
+            item.risk_level.value,
+            item.source_name or item.module,
+            item.title,
+            item.stable_key(),
+        )
+    console.print(table)
 
 
 def _escape_md_cell(text: str) -> str:
@@ -93,59 +219,6 @@ def _split_csv(value: str | None) -> list[str] | None:
         return None
     items = [part.strip() for part in value.split(",") if part.strip()]
     return items or None
-
-
-def _render_scan_markdown_report(report: ScanReport) -> str:
-    lines = [
-        "# Gain-SB 个人公开暴露面综合扫描报告",
-        "",
-        f"- 生成时间：{report.generated_at}",
-        f"- 工具版本：Gain-SB {__version__}",
-        f"- 脱敏目标：{report.target_masked}",
-        "- 合规声明：本报告仅汇总正规官方公开 API 与纯离线/被动核验结果，不含泄露密码明文。",
-        "",
-        "## 采集器覆盖与状态",
-        "",
-        "| 采集器 | 区域 | 状态 | 耗时 (ms) | 命中数 | 说明 |",
-        "| --- | --- | --- | --- | --- | --- |",
-    ]
-    for result in report.results:
-        lines.append(
-            f"| `{result.collector_name}` | `{result.region.value}` | `{result.status.value}` | "
-            f"{result.duration_ms:.1f} | {len(result.findings)} | {_escape_md_cell(result.message)} |"
-        )
-    lines.append("")
-
-    for region in (
-        ExposureRegion.DOMESTIC,
-        ExposureRegion.OVERSEAS,
-        ExposureRegion.GLOBAL,
-    ):
-        scoped = [item for item in report.findings if item.region == region]
-        if not scoped:
-            continue
-        lines.extend(
-            [
-                _REGION_MD_HEADERS[region],
-                "",
-                "| 风险 | 来源 | 暴露字段 | 观测日期 | 标题 | 说明 / 出处链接 |",
-                "| --- | --- | --- | --- | --- | --- |",
-            ]
-        )
-        for item in scoped:
-            source = item.source_name or item.module
-            fields = ", ".join(item.exposed_fields) if item.exposed_fields else "-"
-            observed = item.observed_at or "-"
-            ref = f"[出处]({item.reference_url})" if item.reference_url else "-"
-            detail = f"{item.detail} ({ref})" if item.reference_url else item.detail
-            lines.append(
-                f"| `{item.risk_level.value}` | {_escape_md_cell(source)} | "
-                f"{_escape_md_cell(fields)} | {_escape_md_cell(observed)} | "
-                f"{_escape_md_cell(item.title)} | {_escape_md_cell(detail)} |"
-            )
-        lines.append("")
-
-    return "\n".join(lines).rstrip() + "\n"
 
 
 def _render_collector_status_table(console: Console, report: ScanReport) -> None:
@@ -263,6 +336,41 @@ def info() -> None:
         "合规声明：仅限本人授权标识符的合规自查与实验，禁止用于未经授权的第三方信息收集。"
     )
     console.print(Panel(body, title="环境与合规声明", border_style="green"))
+
+
+@app.command("init-local")
+def init_local(
+    data_dir: Annotated[
+        Path | None,
+        typer.Option("--data-dir", help="本地模板输出目录（默认读取 GAIN_SB_DATA_DIR 或 data/）"),
+    ] = None,
+    force: Annotated[
+        bool,
+        typer.Option("--force/--no-force", help="是否覆盖已存在的本地模板文件"),
+    ] = False,
+) -> None:
+    """在本地数据目录初始化个人档案与人工核验回执模板。"""
+    console = Console(width=120)
+    target_dir = data_dir if data_dir is not None else _default_data_dir()
+    existed_before = {
+        "profile": (target_dir / "profile.local.json").exists(),
+        "manual_receipts": (target_dir / "manual_receipts.local.json").exists(),
+    }
+    paths = create_local_templates(target_dir, force=force)
+
+    console.print(
+        Panel(
+            "已执行本地模板初始化。`data/` 与 `*.local.json` 已通过 `.gitignore` 隔离，"
+            "请勿将真实档案提交至版本库，也严禁在任何本地配置文件中填写明文密码。",
+            title="Gain-SB 本地模板与隐私提醒",
+            border_style="yellow",
+        )
+    )
+    for key, path in paths.items():
+        if force or not existed_before.get(key, False):
+            console.print(f"[green]已创建/更新：[/green]{path}")
+        else:
+            console.print(f"[cyan]已保留现有文件：[/cyan]{path}")
 
 
 @app.command("quick-check")
@@ -412,6 +520,18 @@ def scan(
     username: Annotated[str | None, typer.Option("--username", help="本人常用网名或账号 ID")] = None,
     domain: Annotated[str | None, typer.Option("--domain", help="本人持有域名")] = None,
     ip: Annotated[str | None, typer.Option("--ip", help="本人公网 IP（IPv4/IPv6）")] = None,
+    profile: Annotated[
+        Path | None,
+        typer.Option("--profile", help="可选本地档案 JSON（显式 CLI 参数优先级更高）"),
+    ] = None,
+    manual_receipts: Annotated[
+        Path | None,
+        typer.Option("--manual-receipts", help="可选人工核验回执 JSON（未指定时自动探测 data/manual_receipts.local.json）"),
+    ] = None,
+    include_manual: Annotated[
+        bool,
+        typer.Option("--include-manual/--no-include-manual", help="是否合并人工核验回执"),
+    ] = True,
     default_region: Annotated[
         str, typer.Option("--default-region", help="无国家码手机号的默认解析区域")
     ] = "CN",
@@ -425,22 +545,53 @@ def scan(
         bool,
         typer.Option("--include-passive/--no-include-passive", help="是否一并附带 Wave 1 离线元数据与被动检索链接"),
     ] = True,
+    save_db: Annotated[
+        bool,
+        typer.Option("--save-db/--no-save-db", help="是否将扫描结果写入本地 SQLite 历史库"),
+    ] = True,
+    db: Annotated[
+        Path | None,
+        typer.Option("--db", help="本地 SQLite 数据库路径（默认 GAIN_SB_DATA_DIR/gain_sb.db）"),
+    ] = None,
+    include_imap_db: Annotated[
+        bool,
+        typer.Option("--include-imap-db/--no-include-imap-db", help="报告中是否关联最新 IMAP 快照做泄露交集高亮"),
+    ] = True,
     out: Annotated[
         Path | None,
-        typer.Option("--out", help="Markdown 报告输出路径（默认写入 reports/ 下带时间戳文件）"),
+        typer.Option("--out", help="报告输出路径（按后缀 .md/.html/.json 分发，相对路径默认写入 reports/）"),
     ] = None,
+    html: Annotated[
+        Path | None,
+        typer.Option("--html", help="可选额外导出离线单文件 HTML 报告路径"),
+    ] = None,
+    all_formats: Annotated[
+        bool,
+        typer.Option("--all-formats", help="同时导出 .md、.html 和 .json 三种格式报告"),
+    ] = False,
 ) -> None:
     """并发调度官方公开 API 采集器，输出状态回执与境内外风险汇总报告。"""
     console = Console(width=140)
+    merged: dict[str, str | None] = {
+        "name": name,
+        "phone": phone,
+        "email": email,
+        "username": username,
+        "domain": domain,
+        "ip": ip,
+    }
+    if profile is not None:
+        try:
+            profile_target = load_profile(profile)
+        except (OSError, ValueError, ValidationError) as exc:
+            console.print(f"[bold red]读取档案失败（{profile}）：[/bold red]{exc}")
+            raise typer.Exit(code=2) from exc
+        for field in ("name", "phone", "email", "username", "domain", "ip"):
+            if merged[field] is None:
+                merged[field] = getattr(profile_target, field)
+
     try:
-        target = AuditTarget(
-            name=name,
-            phone=phone,
-            email=email,
-            username=username,
-            domain=domain,
-            ip=ip,
-        )
+        target = AuditTarget(**merged)
     except ValidationError as exc:
         console.print("[bold red]输入参数校验失败：[/bold red]")
         for err in exc.errors():
@@ -450,7 +601,7 @@ def scan(
 
     if not target.has_any_target():
         console.print(
-            "[bold yellow]请至少提供一项待自检标识（--name / --phone / --email / --username / --domain）。[/bold yellow]"
+            "[bold yellow]请至少提供一项待自检标识（--name / --phone / --email / --username / --domain / --ip 或 --profile）。[/bold yellow]"
         )
         raise typer.Exit(code=1)
 
@@ -461,6 +612,21 @@ def scan(
                 analyze_phone(target.phone, default_region=default_region)
             )
         extra_findings.extend(build_passive_dorks(target))
+
+    if include_manual:
+        receipts_path: Path | None = manual_receipts
+        if receipts_path is None:
+            default_receipts = _default_data_dir() / "manual_receipts.local.json"
+            if default_receipts.is_file():
+                receipts_path = default_receipts
+        if receipts_path is not None:
+            try:
+                extra_findings.extend(load_manual_receipts(receipts_path))
+            except (OSError, ValueError, ValidationError) as exc:
+                console.print(
+                    f"[bold red]读取人工核验回执失败（{receipts_path}）：[/bold red]{exc}"
+                )
+                raise typer.Exit(code=2) from exc
 
     settings = _load_settings()
     engine = _build_scan_engine(settings)
@@ -478,10 +644,31 @@ def scan(
         console.print(f"[bold red]参数错误：[/bold red]{exc}")
         raise typer.Exit(code=2) from exc
 
+    db_path = _resolve_db_path(db)
+    run_id: str | None = None
+    finding_states: dict[str, tuple[str, str]] = {}
+    imap_services: list[RegisteredService] = []
+    if save_db:
+        store = AuditStore(db_path)
+        run_id = store.save_scan_report(report)
+        finding_states = store.get_finding_states()
+        if include_imap_db:
+            _, imap_services = store.get_latest_imap_services()
+    elif db_path.exists():
+        store = AuditStore(db_path)
+        finding_states = store.get_finding_states()
+        if include_imap_db:
+            _, imap_services = store.get_latest_imap_services()
+
+    panel_lines = [
+        f"脱敏目标：{report.target_masked}",
+        f"调度采集器：{len(report.results)} 个 | 汇总去重条目：{len(report.findings)} 条",
+    ]
+    if run_id is not None:
+        panel_lines.append(f"运行编号：{run_id} | 数据库：{db_path}")
     console.print(
         Panel(
-            f"脱敏目标：{report.target_masked}\n"
-            f"调度采集器：{len(report.results)} 个 | 汇总去重条目：{len(report.findings)} 条",
+            "\n".join(panel_lines),
             title=f"Gain-SB v{__version__} 综合暴露面扫描",
             border_style="blue",
         )
@@ -497,15 +684,25 @@ def scan(
         if scoped:
             _render_region_table(console, region, scoped)
 
-    if out is None:
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        resolved_out = Path("reports") / f"scan_{stamp}.md"
-    else:
-        resolved_out = _resolve_report_path(out)
-
-    resolved_out.parent.mkdir(parents=True, exist_ok=True)
-    resolved_out.write_text(_render_scan_markdown_report(report), encoding="utf-8")
-    console.print(f"[green]综合 Markdown 报告已保存：[/green]{resolved_out}")
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    file_stem = run_id or f"scan_{stamp}"
+    output_targets = _plan_scan_outputs(
+        out,
+        file_stem=file_stem,
+        all_formats=all_formats,
+        html=html,
+    )
+    for fmt, target_path in output_targets:
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        content = _render_report_content(
+            fmt,
+            report,
+            run_id=run_id,
+            finding_states=finding_states,
+            imap_services=imap_services if include_imap_db else [],
+        )
+        target_path.write_text(content, encoding="utf-8")
+        console.print(f"[green]报告已保存 ({fmt})：[/green]{target_path}")
 
 
 @app.command("check-password")
@@ -580,6 +777,14 @@ def imap_audit(
     breach_domains: Annotated[
         str | None, typer.Option("--breach-domains", help="可选已知泄露域名列表（逗号分隔，用于本地交叉标红）")
     ] = None,
+    save_db: Annotated[
+        bool,
+        typer.Option("--save-db/--no-save-db", help="是否将脱敏后的 IMAP 服务清单写入本地 SQLite"),
+    ] = True,
+    db: Annotated[
+        Path | None,
+        typer.Option("--db", help="本地 SQLite 数据库路径（默认 GAIN_SB_DATA_DIR/gain_sb.db）"),
+    ] = None,
     out: Annotated[
         Path | None, typer.Option("--out", help="可选导出 .md 或 .json 报告路径（相对路径默认写入 reports/）")
     ] = None,
@@ -625,6 +830,13 @@ def imap_audit(
         services = cross_check_breached_domains(services, set(breach_list))
 
     masked_user = _mask_mailbox_user(resolved_user)
+    if save_db:
+        db_path = _resolve_db_path(db)
+        snapshot_id = AuditStore(db_path).save_imap_services(masked_user, services)
+        console.print(
+            f"[green]IMAP 审计快照已保存：[/green]#{snapshot_id} -> {db_path}"
+        )
+
     console.print(
         Panel(
             f"脱敏账号：{masked_user}\n"
@@ -683,3 +895,172 @@ def imap_audit(
                 encoding="utf-8",
             )
         console.print(f"[green]脱敏邮箱审计清单已保存：[/green]{resolved_out}")
+
+
+@app.command("history")
+def history(
+    db: Annotated[
+        Path | None,
+        typer.Option("--db", help="本地 SQLite 数据库路径（默认 GAIN_SB_DATA_DIR/gain_sb.db）"),
+    ] = None,
+    limit: Annotated[
+        int,
+        typer.Option("--limit", help="返回最近 N 次扫描记录"),
+    ] = 20,
+) -> None:
+    """列出本地 SQLite 中保存的历史扫描记录。"""
+    console = Console(width=160)
+    db_path = _resolve_db_path(db)
+    if not db_path.exists():
+        console.print(f"[yellow]未找到本地数据库：[/yellow]{db_path}（请先运行 gain-sb scan）。")
+        return
+
+    runs = AuditStore(db_path).list_runs(limit=limit)
+    if not runs:
+        console.print(f"[yellow]暂无历史扫描记录：[/yellow]{db_path}")
+        return
+
+    table = Table(
+        title=f"Gain-SB 历史扫描记录（共 {len(runs)} 条）",
+        show_header=True,
+        show_lines=True,
+        header_style="bold cyan",
+        expand=True,
+    )
+    table.add_column("run_id", no_wrap=True)
+    table.add_column("generated_at", no_wrap=True)
+    table.add_column("target_masked", ratio=1, overflow="fold")
+    table.add_column("total", justify="right", no_wrap=True)
+    table.add_column("high", justify="right", no_wrap=True)
+    table.add_column("medium", justify="right", no_wrap=True)
+    table.add_column("low", justify="right", no_wrap=True)
+    table.add_column("info", justify="right", no_wrap=True)
+
+    for row in runs:
+        table.add_row(
+            row.run_id,
+            row.generated_at,
+            row.target_masked,
+            str(row.total_findings),
+            str(row.high_count),
+            str(row.medium_count),
+            str(row.low_count),
+            str(row.info_count),
+        )
+    console.print(table)
+
+
+@app.command("diff")
+def diff(
+    base_run_id: Annotated[str, typer.Argument(help="基准运行编号（BASE_RUN_ID）")],
+    target_run_id: Annotated[str, typer.Argument(help="对比目标运行编号（TARGET_RUN_ID）")],
+    db: Annotated[
+        Path | None,
+        typer.Option("--db", help="本地 SQLite 数据库路径（默认 GAIN_SB_DATA_DIR/gain_sb.db）"),
+    ] = None,
+) -> None:
+    """对比两次历史扫描结果，展示新增、已移除与未变更条目。"""
+    console = Console(width=160)
+    db_path = _resolve_db_path(db)
+    if not db_path.exists():
+        console.print(f"[bold red]未找到本地数据库：[/bold red]{db_path}")
+        raise typer.Exit(code=2)
+
+    try:
+        run_diff = AuditStore(db_path).diff_runs(base_run_id, target_run_id)
+    except KeyError as exc:
+        console.print(f"[bold red]运行编号不存在：[/bold red]{exc}")
+        raise typer.Exit(code=2) from exc
+
+    console.print(
+        Panel(
+            f"基准：{run_diff.base_run_id} -> 目标：{run_diff.target_run_id}\n"
+            f"新增：{len(run_diff.added)} | 已消退：{len(run_diff.resolved)} | 未变更：{run_diff.unchanged_count}",
+            title="Gain-SB 扫描差异对比",
+            border_style="blue",
+        )
+    )
+    _render_diff_table(console, "新增发现 (added)", run_diff.added, "bold red")
+    _render_diff_table(console, "已消退发现 (resolved)", run_diff.resolved, "bold green")
+
+
+@app.command("mark")
+def mark(
+    finding_key: Annotated[str, typer.Argument(help="发现项稳定键（finding_key）")],
+    status: Annotated[
+        RemediationStatus,
+        typer.Option("--status", help="处置状态：open | in_progress | mitigated | false_positive"),
+    ],
+    note: Annotated[
+        str,
+        typer.Option("--note", help="可选处置备注"),
+    ] = "",
+    db: Annotated[
+        Path | None,
+        typer.Option("--db", help="本地 SQLite 数据库路径（默认 GAIN_SB_DATA_DIR/gain_sb.db）"),
+    ] = None,
+) -> None:
+    """更新指定发现项的本地整改处置状态与备注。"""
+    console = Console(width=120)
+    db_path = _resolve_db_path(db)
+    AuditStore(db_path).update_finding_status(finding_key, status, note=note)
+    detail = f"{finding_key} -> {status.value}"
+    if note:
+        detail += f"（备注：{note}）"
+    console.print(f"[green]已更新处置状态：[/green]{detail} | 数据库：{db_path}")
+
+
+@app.command("report")
+def export_report(
+    run_id: Annotated[str, typer.Argument(help="历史扫描运行编号（RUN_ID）")],
+    fmt: Annotated[
+        str,
+        typer.Option("--format", help="导出格式：html | md | json"),
+    ] = "html",
+    out: Annotated[
+        Path | None,
+        typer.Option("--out", help="输出路径（默认 reports/{run_id}.{fmt}）"),
+    ] = None,
+    db: Annotated[
+        Path | None,
+        typer.Option("--db", help="本地 SQLite 数据库路径（默认 GAIN_SB_DATA_DIR/gain_sb.db）"),
+    ] = None,
+) -> None:
+    """从本地 SQLite 重新渲染指定运行编号的离线报告。"""
+    console = Console(width=120)
+    fmt_norm = fmt.strip().lower()
+    if fmt_norm not in {"html", "md", "json"}:
+        console.print(
+            f"[bold red]不支持的导出格式：[/bold red]{fmt}（仅支持 html | md | json）"
+        )
+        raise typer.Exit(code=2)
+
+    db_path = _resolve_db_path(db)
+    if not db_path.exists():
+        console.print(f"[bold red]未找到本地数据库：[/bold red]{db_path}")
+        raise typer.Exit(code=2)
+
+    store = AuditStore(db_path)
+    report_data = store.get_run_report(run_id)
+    if report_data is None:
+        console.print(f"[bold red]未找到运行编号：[/bold red]{run_id}")
+        raise typer.Exit(code=2)
+
+    finding_states = store.get_finding_states()
+    _, imap_services = store.get_latest_imap_services()
+
+    rendered = _render_report_content(
+        fmt_norm,
+        report_data,
+        run_id=run_id,
+        finding_states=finding_states,
+        imap_services=imap_services,
+    )
+    resolved_out = (
+        Path("reports") / f"{run_id}.{fmt_norm}"
+        if out is None
+        else _resolve_report_path(out)
+    )
+    resolved_out.parent.mkdir(parents=True, exist_ok=True)
+    resolved_out.write_text(rendered, encoding="utf-8")
+    console.print(f"[green]离线报告已导出 ({fmt_norm})：[/green]{resolved_out}")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import re
 from enum import Enum
@@ -31,6 +32,15 @@ class RiskLevel(str, Enum):
     LOW = "low"
     MEDIUM = "medium"
     HIGH = "high"
+
+
+class RemediationStatus(str, Enum):
+    """Manual remediation tracking status for an exposure finding."""
+
+    OPEN = "open"
+    IN_PROGRESS = "in_progress"
+    MITIGATED = "mitigated"
+    FALSE_POSITIVE = "false_positive"
 
 
 RISK_PRIORITY: dict[RiskLevel, int] = {
@@ -213,6 +223,19 @@ class ExposureFinding(BaseModel):
     exposed_fields: list[str] = Field(default_factory=list)
     observed_at: str | None = None
 
+    def stable_key(self) -> str:
+        """Return a deterministic 16-char SHA-256 key identifying this finding."""
+        raw = "|".join(
+            [
+                self.module.strip(),
+                self.region.value,
+                self.source_name.strip(),
+                (self.reference_url or "").strip(),
+                self.title.strip(),
+            ]
+        )
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
 
 class CollectorRunResult(BaseModel):
     """Execution receipt and findings produced by one collector."""
@@ -250,3 +273,30 @@ class RegisteredService(BaseModel):
     email_count: int = Field(ge=1)
     matched_categories: list[str] = Field(default_factory=list)
     breach_hits: list[str] = Field(default_factory=list)
+
+
+class RunSummary(BaseModel):
+    """Compact summary record for a persisted scan run."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    run_id: str
+    generated_at: str
+    target_masked: str
+    total_findings: int = 0
+    high_count: int = 0
+    medium_count: int = 0
+    low_count: int = 0
+    info_count: int = 0
+
+
+class RunDiff(BaseModel):
+    """Comparison result between two persisted scan runs."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    base_run_id: str
+    target_run_id: str
+    added: list[ExposureFinding] = Field(default_factory=list)
+    resolved: list[ExposureFinding] = Field(default_factory=list)
+    unchanged_count: int = 0

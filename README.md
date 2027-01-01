@@ -1,40 +1,63 @@
 # Gain-SB
 
-个人公开暴露面合规自检工具（仅限本地离线解析与被动检索链接生成）。
+个人公开暴露面合规自检工具（v1.0.0）——从离线元数据解析、正规公开 API 并发采集、本地只读邮箱审计，到 SQLite 历史留痕、差异对比、处置跟踪与 100% 离线单文件 HTML 报告的完整合规闭环。
 
 ## 项目定位与合规声明
 
-- **用途限定**：仅用于本人已授权标识符的公开暴露面合规自查、隐私风险盘点与教学实验。
-- **纯本地与被动模式**：不接入任何泄露库或社工库接口，不包含第三方站点爬虫或反爬绕过逻辑，运行期零自动外发抓取。
-- **零真实隐私示例**：仓库源码、配置与测试用例仅使用虚构占位数据（如 `+8613800138000`、`alice@example.com`、`test@example.com`、`demo_user`）。
+- **用途限定**：仅用于本人已授权标识符的公开暴露面合规自查、隐私风险盘点与教学实验，严禁用于未经授权的第三方信息收集。
+- **零泄露库 / 零爬虫**：不接入任何地下泄露库或社工库接口，不包含第三方站点爬虫或反爬绕过逻辑；仅在用户显式触发扫描或检测时调用正规官方公开 API 或执行本地只读审计。
+- **100% 离线单文件 HTML 报告**：导出 HTML 采用纯内联样式的暖纸浅色排版，零渐变、零外部 CDN、零外链字体、零远程 `<script>` / `<link>` 资源；对标题与详情执行 HTML 转义，并拦截 `javascript:` 等非安全 URL 协议。
+- **标准库 SQLite 零新增依赖**：历史运行、差异对比、发现项处置状态与 IMAP 注册服务清单全部通过 Python 标准库 `sqlite3` 持久化于本地 `data/gain_sb.db`，v1.0.0 **零新增**运行时或开发依赖。
+- **不落盘、不回显凭据**：密码检测采用 HIBP k-Anonymity（仅发送 SHA-1 前 5 位）；IMAP 审计强制 `readonly=True` 仅解析邮件头；DeHashed 等采集器仅聚合泄露源名称与字段类别，绝不输出密码明文。
+- **零真实隐私示例**：本仓库源码、文档、配置模板与测试用例仅使用虚构占位数据（如 `13800138000`、`+8613800138000`、`alice@example.com`、`test@example.com`、`demo_user`、`example.com`、`203.0.113.42`）。
 
-## 模块结构（Wave 1 – Wave 3 / v0.3.0）
+## v1.0.0 架构总览
 
-- `src/gain_sb/config.py`：基于 Pydantic v2 + `python-dotenv` 的 `Settings` 与 `mask_secret()` 密钥脱敏工具。
-- `src/gain_sb/models.py`：`AuditTarget`（含 `ip` IPv4/IPv6 校验与脱敏）、强溯源 `ExposureFinding`、`CollectorStatus`（含 `skipped_missing_dependency`）、`CollectorRunResult`、`ScanReport` 与 `RegisteredService`。
-- `src/gain_sb/modules/phone_meta.py`：纯离线手机号元数据解析。
-- `src/gain_sb/modules/dork_builder.py`：境内（百度）与境外（Google/Bing/GitHub）被动检索 URL 构造。
-- `src/gain_sb/modules/imap_audit.py`：本地只读邮箱「隐形账号」审计器（强制 `readonly=True`，仅 `BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)]`，零正文下载、零密码落盘）。
-- `src/gain_sb/engine.py`：异步并发 `ScanEngine`（`asyncio.Semaphore` 限流、异常隔离、按 `(source_name, reference_url, title)` 去重及风险排序）。
-- `src/gain_sb/collectors/`：共 **16** 个内置境内外官方公开 API / 本地 CLI 采集器：
-  - Wave 2 免 Key 源：`xposedornot`、`hudsonrock`、`leakcheck_public`、`github_footprint`（可选 `GITHUB_TOKEN`）、`identity_profiles`（Gravatar / Keybase / OpenPGP）。
-  - Wave 2 需 Key 源：`hibp`（`HIBP_API_KEY`）、`search_serper`（`SERPER_API_KEY`）、`search_serpapi`（`SERPAPI_API_KEY`）、`search_bocha`（`BOCHA_API_KEY`）。
-  - Wave 3 新增 7 个采集器：
-    - `domain_footprint`（免 Key，聚合 `crt.sh` / RDAP / Wayback CDX / URLScan.io，可选 `URLSCAN_API_KEY`）。
-    - `ipqs`（`IPQS_API_KEY`）、`dehashed`（`DEHASHED_API_KEY`，仅聚合库名与字段类别，严禁输出原始密码）、`osint_industries`（`OSINT_INDUSTRIES_API_KEY`）。
-    - `shodan_leakix`（`SHODAN_API_KEY` 或 `LEAKIX_API_KEY` 任一激活）。
-    - `cn_enterprise`（`CN_ENT_API_TOKEN` + 可配置 `CN_ENT_API_URL`）。
-    - `maigret`（本地可选 CLI，未安装时自动标记 `skipped_missing_dependency`；可选安装 `pip install -e ".[osint]"`）。
-- `src/gain_sb/cli.py`：提供 `info`、`quick-check`、`config-check`、`scan`（支持 `--ip`）、`check-password` 与 `imap-audit`。
+### 核心底座
 
-## 后续模块规划
+- `src/gain_sb/config.py`：基于 Pydantic v2 与 `python-dotenv` 的 `Settings` 配置加载器及 `mask_secret()` 密钥脱敏工具。
+- `src/gain_sb/models.py`：`AuditTarget`（支持 `name` / `phone` / `email` / `username` / `domain` / `ip` 校验与脱敏）、`ExposureFinding`（含确定性 16 位哈希 `stable_key()`）、`RemediationStatus`（`open` / `in_progress` / `mitigated` / `false_positive`）、`CollectorStatus`、`CollectorRunResult`、`ScanReport`、`RegisteredService`、`RunSummary` 与 `RunDiff`。
+- `src/gain_sb/engine.py`：异步并发 `ScanEngine`（`asyncio.Semaphore` 并发限流、单采集器异常隔离、按 `(source_name, reference_url, title)` 去重并按风险优先级排序）。
+- `src/gain_sb/cli.py`：基于 Typer + Rich 的命令行入口 `gain-sb`。
 
-- 本地配置文件加载（仅读取被 `.gitignore` 隔离的 `*.local.*` / `data/`）。
-- 导出报告模板扩展与更多合规公开渠道核验清单。
+### Wave 1：纯离线解析与被动链接模块
+
+- `src/gain_sb/modules/phone_meta.py`：基于 `phonenumbers` 的纯离线手机号段、归属地、运营商与类型解析（零网络请求）。
+- `src/gain_sb/modules/dork_builder.py`：境内（百度）与境外（Google / Bing / GitHub）被动检索 URL 构造器，仅供本人在浏览器人工核验。
+- `src/gain_sb/modules/imap_audit.py`：本地只读邮箱「隐形账号」审计器，强制 `readonly=True`，仅使用 `BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)]` 读取邮件头，支持与已知泄露域名做本地交叉标红。
+
+### Wave 2 & Wave 3：16 个内置采集器
+
+全部采集器由 `src/gain_sb/collectors/` 注册，缺失密钥、输入或本地依赖时自动跳过，互不阻塞：
+
+| 采集器 | 波次 | 区域 | 密钥 / 本地依赖 | 说明 |
+| --- | --- | --- | --- | --- |
+| `xposedornot` | Wave 2 | `overseas` | 免 Key | 邮箱公开泄露分析查询 |
+| `hudsonrock` | Wave 2 | `overseas` | 免 Key | Hudson Rock Cavalier 窃密情报 OSINT 查询 |
+| `leakcheck_public` | Wave 2 | `global` | 免 Key | LeakCheck 官方公开元数据查询 |
+| `hibp` | Wave 2 | `overseas` | `HIBP_API_KEY`（必需） | Have I Been Pwned API v3 邮箱泄露事件查询 |
+| `github_footprint` | Wave 2 | `overseas` | `GITHUB_TOKEN`（可选） | GitHub 公开资料与提交记录邮箱暴露排查 |
+| `identity_profiles` | Wave 2 | `overseas` | 免 Key | Gravatar / Keybase / OpenPGP 公开身份档案核验 |
+| `search_serper` | Wave 2 | `overseas` | `SERPER_API_KEY`（必需） | Google Serper 官方搜索 API |
+| `search_serpapi` | Wave 2 | `domestic` | `SERPAPI_API_KEY`（必需） | SerpApi 百度搜索接口 |
+| `search_bocha` | Wave 2 | `domestic` | `BOCHA_API_KEY`（必需） | Bocha 博查中文网页搜索 API |
+| `domain_footprint` | Wave 3 | `global` | `URLSCAN_API_KEY`（可选） | 聚合 `crt.sh` / RDAP / Wayback CDX / URLScan.io |
+| `ipqs` | Wave 3 | `overseas` | `IPQS_API_KEY`（必需） | IPQualityScore 手机号/邮箱风险与泄露画像 |
+| `dehashed` | Wave 3 | `overseas` | `DEHASHED_API_KEY`（必需） | DeHashed API v2（仅提取库名与字段类别，禁出明文密码） |
+| `osint_industries` | Wave 3 | `overseas` | `OSINT_INDUSTRIES_API_KEY`（必需） | OSINT Industries API v2 公开画像查询 |
+| `shodan_leakix` | Wave 3 | `global` | `SHODAN_API_KEY` 或 `LEAKIX_API_KEY`（任一） | Shodan 与 LeakIX 暴露面查询 |
+| `cn_enterprise` | Wave 3 | `domestic` | `CN_ENT_API_TOKEN`（必需，可配 `CN_ENT_API_URL`） | 国内企业工商开放平台接口（默认适配天眼查开放平台） |
+| `maigret` | Wave 3 | `overseas` | 本地 `maigret` CLI（可选 `.[osint]`） | `maigret_adapter.py` 适配器，未安装自动标记 `skipped_missing_dependency` |
+
+### Wave 4：本地闭环、持久化与离线报告模块
+
+- `src/gain_sb/importers.py`：生成本地私有模板（`create_local_templates`），加载个人画像（`load_profile`）与人工官方核验回执（`load_manual_receipts`）；加载回执时自动跳过 `_example: true` 示例条目，并将真实记录归一化为 `module="manual_receipt"`。
+- `src/gain_sb/storage.py`：标准库 SQLite 存储层 `AuditStore`（默认 `data/gain_sb.db`，可通过环境变量 `GAIN_SB_DATA_DIR` 覆盖），支持扫描存档、历史列表、双次运行差异对比（`diff_runs`）、`stable_key` 跨扫描处置状态持久化与 IMAP 服务清单读写。
+- `src/gain_sb/reporter.py`：多格式报告渲染器（`render_markdown_report` / `render_json_report` / `render_html_report`），生成含采集器状态、风险汇总、境内/境外/全局发现项、处置状态与 IMAP 泄露交集标注的报告；HTML 100% 离线、零渐变、零外部 CDN 并内置 XSS 防护。
 
 ## 本地安装
 
-需要 Python 3.11+。
+需要 Python 3.11+。v1.0.0 未引入任何新增运行时或开发依赖。
 
 ```bash
 python3.12 -m venv .venv
@@ -49,71 +72,145 @@ uv venv .venv --python python3.12
 uv pip install --python .venv/bin/python -e ".[dev]"
 ```
 
-## CLI 使用示例（虚构占位数据）
-
-配置可选 API Key（先复制模板为本地 `.env`，真实 `.env` 已被 `.gitignore` 忽略）：
+如需启用可选本地 CLI 采集器 `maigret`，再按需安装：
 
 ```bash
+pip install -e ".[osint]"
+```
+
+## 标准端到端工作流（1 – 9 步）
+
+以下命令按真实合规自检闭环顺序排列，示例全部使用虚构占位数据。
+
+### 1. 环境核验与密钥配置检查
+
+```bash
+gain-sb info
 cp .env.example .env
 gain-sb config-check
 ```
 
-查看环境与合规声明：
+按需在本地 `.env` 中填入官方 API Key（真实 `.env` 已被 `.gitignore` 忽略），留空字段会自动跳过。`config-check` 仅展示脱敏后的末尾 4 位。
+
+### 2. 初始化本地私有档案与人工核验回执模板
 
 ```bash
-gain-sb info
+gain-sb init-local
 ```
 
-执行一次快速离线自检：
+该命令在受 `.gitignore` 隔离的 `data/` 目录下创建两个本地文件（默认保留已存在文件不覆盖）：
 
-```bash
-gain-sb quick-check \
-  --phone "+8613800138000" \
-  --email "test@example.com" \
-  --username "demo_user"
+- `data/profile.local.json`：本人待核验标识档案（虚构示例）：
+
+```json
+{
+  "name": "示例用户",
+  "phone": "+8613800138000",
+  "email": "alice@example.com",
+  "username": "demo_user",
+  "domain": "example.com",
+  "ip": "203.0.113.42"
+}
 ```
 
-执行异步并发综合扫描（支持 `--ip` / `--only` / `--exclude` / `--no-include-passive` / `--out`）：
+- `data/manual_receipts.local.json`：预置 4 个官方人工核验回执槽位，填写真实核验结果后记得移除或将对应项的 `_example` 设为 `false`（带 `_example: true` 的示例项会在扫描时自动跳过）：
+  - `miit_yizhengtongcha`：工信部一证通查人工核验回执
+  - `google_results_about_you`：Google「关于你的搜索结果」人工核验回执
+  - `cn_public_records`：境内公开政务/裁判/工商记录人工核验回执
+  - `data_brokers`：境外数据经纪商（Data Brokers）退订/检索回执
 
-```bash
-gain-sb scan \
-  --phone "+8613800138000" \
-  --email "test@example.com" \
-  --username "demo_user" \
-  --domain "example.com" \
-  --ip "203.0.113.42" \
-  --out reports/self_check.md
-```
+> 若仅使用国内手机号占位示例，也可写作 `13800138000`（配合默认区域 `CN` 解析）。
 
-运行本地只读邮箱「隐形账号」审计（仅解析邮件头，数据不出本机）：
+### 3. 执行本地只读邮箱「隐形账号」审计
 
 ```bash
 gain-sb imap-audit \
   --host imap.example.com \
   --user test@example.com \
-  --limit 500 \
-  --out reports/imap_services.md
+  --limit 500
 ```
 
-使用 HIBP k-Anonymity 安全检测密码泄露次数（仅发送 SHA-1 前 5 位，不落盘、不回显）：
+- 强制以 `readonly=True` 打开目录（默认 `INBOX`，可用 `--folder` 指定），仅读取 `FROM` / `SUBJECT` / `DATE` 邮件头，**绝不下载邮件正文**。
+- 可通过 `--port`（默认读取 `IMAP_PORT` 或 `993`）、`--breach-domains`（本地已知泄露域名交叉标红）或 `--out reports/imap_services.md` 额外导出清单。
+- 审计结果自动写入本地 SQLite（`data/gain_sb.db`），供后续综合扫描自动做泄露域名交集分析。
+- 若 `.env` 未设置 `IMAP_PASSWORD`，终端会以隐藏输入方式提示输入授权码，不落盘、不回显。
+
+### 4. 执行综合暴露面扫描并一次生成三格式报告
+
+```bash
+gain-sb scan --profile data/profile.local.json --all-formats
+```
+
+- 同时生成 `reports/{run_id}.md`、`reports/{run_id}.html` 与 `reports/{run_id}.json`。
+- 自动合并 `data/manual_receipts.local.json` 中的真实人工回执（可用 `--manual-receipts` 指定路径），并与 SQLite 中最新 IMAP 注册服务清单执行泄露域名交集标注。
+- 也支持直接传参或按需筛选采集器：`--phone` / `--email` / `--username` / `--domain` / `--ip` / `--only` / `--exclude` / `--no-include-passive` / `--out`。
+
+### 5. 查看 SQLite 历史扫描记录
+
+```bash
+gain-sb history
+```
+
+列出本地 `data/gain_sb.db` 中已存档的 `run_id`、生成时间、脱敏目标与各风险等级计数（`high` / `medium` / `low` / `info`）。
+
+### 6. 标记发现项处置状态（跨扫描持久化）
+
+```bash
+gain-sb mark <FINDING_KEY> --status mitigated --note "已开启二次验证并注销旧账号"
+```
+
+- `<FINDING_KEY>` 取自报告或终端输出中的 16 位确定性哈希 `stable_key()`。
+- 可选状态：`open`（待处理）、`in_progress`（处理中）、`mitigated`（已缓解）、`false_positive`（误报）。
+- 处置状态保存在 SQLite 中，后续新扫描或重导报告会自动继承。
+
+### 7. 对比两次扫描的暴露面变化
+
+```bash
+gain-sb diff <BASE_RUN_ID> <TARGET_RUN_ID>
+```
+
+输出两次运行之间的新增项（`added`）、已消失/已解决项（`resolved`）与未变更条数（`unchanged_count`），按风险优先级排序。
+
+### 8. 按需重导任意历史运行的最新报告
+
+```bash
+gain-sb report <RUN_ID> --format html --out reports/latest.html
+```
+
+支持 `--format` 取 `md` / `html` / `json`，重导时会自动带入最新的 `mark` 处置状态与 IMAP 交集信息，生成的 HTML 同样 100% 离线、可直接双击浏览。
+
+### 9. 密码 k-Anonymity 检测与离线单元测试
 
 ```bash
 gain-sb check-password
-```
-
-运行全部离线确定性单元测试：
-
-```bash
 pytest -v
 ```
 
-## 隐私隔离说明
+- `check-password` 仅向 HIBP 公共接口发送密码 SHA-1 哈希的前 5 位字符，完整密码与哈希后缀不出本机、不落盘、不回显。
+- `pytest -v` 运行全部离线确定性测试；`tests/conftest.py` 会将 `GAIN_SB_DATA_DIR` 自动重定向至临时目录，**不会污染**本地 `data/gain_sb.db`。
 
-为防止个人自查输入与生成报告误提交或推送至 GitHub，`.gitignore` 已强制忽略以下路径：
+### 补充：纯离线快速自检（零网络、零数据库写入）
 
-- `data/`：本地输入配置与缓存目录
-- `reports/`：本地生成的自检报告目录
-- `.env` / `.env.*`：本地环境变量文件
-- `*.local.json` / `*.local.*`：本地覆盖配置
-- `*.db` / `*.sqlite` / `*.sqlite*`：本地数据库文件
-- `.venv/`：本地 Python 虚拟环境
+如果只想快速解析手机号元数据并生成被动检索链接，可直接运行：
+
+```bash
+gain-sb quick-check \
+  --phone "+8613800138000" \
+  --email "test@example.com" \
+  --username "demo_user" \
+  --out reports/quick_check.md
+```
+
+## 隐私隔离表
+
+`.gitignore` 已强制忽略所有本地私有输入、数据库、运行产物与密钥文件，防止误提交或推送到 GitHub：
+
+| 忽略规则 | 典型内容 | 说明 |
+| --- | --- | --- |
+| `data/` | `data/profile.local.json`、`data/manual_receipts.local.json`、`data/gain_sb.db` | 本地个人档案、人工回执与 SQLite 历史库 |
+| `reports/` | `reports/{run_id}.{md,html,json}`、`reports/latest.html` | 本地生成的 Markdown / HTML / JSON 报告 |
+| `.env`（及 `.env.*`，保留 `.env.example`） | API Key、`IMAP_PASSWORD`、本地超时/并发覆盖 | 本地环境变量密钥文件，禁止入库 |
+| `*.db`（及 `*.sqlite`、`*.sqlite*`） | `gain_sb.db` 及 WAL/SHM 附属文件 | 本地 SQLite 数据库文件 |
+| `*.local.*`（含 `*.local.json`） | `profile.local.json`、`manual_receipts.local.json` | 本地私有覆盖配置与回执模板实例 |
+| `.venv/` | 本地 Python 虚拟环境 | 不纳入版本控制 |
+| `gsb/` | 本地临时截图/草稿目录 | 避免误推送本地辅助文件 |
