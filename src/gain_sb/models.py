@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import re
 from enum import Enum
 
@@ -47,6 +48,7 @@ class CollectorStatus(str, Enum):
     NO_FINDINGS = "no_findings"
     SKIPPED_MISSING_KEY = "skipped_missing_key"
     SKIPPED_MISSING_INPUT = "skipped_missing_input"
+    SKIPPED_MISSING_DEPENDENCY = "skipped_missing_dependency"
     RATE_LIMITED = "rate_limited"
     ERROR = "error"
 
@@ -87,6 +89,15 @@ def _mask_email(email: str) -> str:
     return f"{_mask_token(local)}@{_mask_domain(domain)}"
 
 
+def _mask_ip(ip_str: str) -> str:
+    """Mask an IPv4 or IPv6 address while preserving rough network prefix."""
+    if "." in ip_str:
+        octets = ip_str.split(".")
+        return f"{octets[0]}.{octets[1]}.***.***"
+    parts = ipaddress.IPv6Address(ip_str).exploded.split(":")
+    return f"{parts[0]}:{parts[1]}:****:****"
+
+
 class AuditTarget(BaseModel):
     """User-supplied target identifiers for local compliance self-audit."""
 
@@ -97,8 +108,9 @@ class AuditTarget(BaseModel):
     email: str | None = None
     username: str | None = None
     domain: str | None = None
+    ip: str | None = None
 
-    @field_validator("name", "phone", "email", "username", "domain", mode="before")
+    @field_validator("name", "phone", "email", "username", "domain", "ip", mode="before")
     @classmethod
     def _strip_and_empty_to_none(cls, value: object) -> object:
         if isinstance(value, str):
@@ -146,9 +158,19 @@ class AuditTarget(BaseModel):
             raise ValueError("Invalid domain format")
         return normalized
 
+    @field_validator("ip")
+    @classmethod
+    def _validate_ip(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        try:
+            return str(ipaddress.ip_address(value))
+        except ValueError as exc:
+            raise ValueError("Invalid IPv4 or IPv6 address") from exc
+
     def has_any_target(self) -> bool:
         """Return True when at least one audit identifier is set."""
-        return any((self.name, self.phone, self.email, self.username, self.domain))
+        return any((self.name, self.phone, self.email, self.username, self.domain, self.ip))
 
     def masked_fields(self) -> dict[str, str]:
         """Return a mapping of populated field names to masked display values."""
@@ -163,6 +185,8 @@ class AuditTarget(BaseModel):
             masked["username"] = _mask_token(self.username)
         if self.domain is not None:
             masked["domain"] = _mask_domain(self.domain)
+        if self.ip is not None:
+            masked["ip"] = _mask_ip(self.ip)
         return masked
 
     def masked_summary(self) -> str:
@@ -212,3 +236,17 @@ class ScanReport(BaseModel):
     generated_at: str
     results: list[CollectorRunResult] = Field(default_factory=list)
     findings: list[ExposureFinding] = Field(default_factory=list)
+
+
+class RegisteredService(BaseModel):
+    """Service account inferred locally from read-only IMAP message headers."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    domain: str
+    sample_sender: str
+    first_seen: str | None = None
+    last_seen: str | None = None
+    email_count: int = Field(ge=1)
+    matched_categories: list[str] = Field(default_factory=list)
+    breach_hits: list[str] = Field(default_factory=list)

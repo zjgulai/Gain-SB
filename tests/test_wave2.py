@@ -257,7 +257,7 @@ def test_hibp_collector_headers_positive_and_404() -> None:
     def hit_handler(request: httpx.Request) -> httpx.Response:
         assert request.url.host == "haveibeenpwned.com"
         assert request.headers["hibp-api-key"] == "hibp_test_key_9988"
-        assert request.headers["user-agent"] == "Gain-SB/0.2.0"
+        assert request.headers["user-agent"] == "Gain-SB/0.3.0"
         assert request.url.params["truncateResponse"] == "false"
         return httpx.Response(
             200,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 import time
 from abc import ABC, abstractmethod
 
@@ -34,7 +35,9 @@ class BaseCollector(ABC):
     region: ExposureRegion
     required_any_inputs: tuple[str, ...]
     required_env_vars: tuple[str, ...] = ()
+    required_any_env_vars: tuple[str, ...] = ()
     optional_env_vars: tuple[str, ...] = ()
+    required_binary: str | None = None
 
     def has_required_inputs(self, target: AuditTarget) -> bool:
         """Return True if at least one required identifier is present."""
@@ -49,6 +52,18 @@ class BaseCollector(ABC):
             for env_var in self.required_env_vars
             if not settings.get_env_value(env_var)
         ]
+
+    def has_any_required_env_vars(self, settings: Settings) -> bool:
+        """Return True when required_any_env_vars is empty or any listed var is set."""
+        if not self.required_any_env_vars:
+            return True
+        return any(bool(settings.get_env_value(var)) for var in self.required_any_env_vars)
+
+    def is_binary_installed(self) -> bool:
+        """Return True when no external binary is needed or shutil.which locates it."""
+        if not self.required_binary:
+            return True
+        return shutil.which(self.required_binary) is not None
 
     async def run(
         self,
@@ -67,6 +82,18 @@ class BaseCollector(ABC):
                 message=f"缺少输入字段（需至少提供：{needed}）",
             )
 
+        if self.required_binary and not self.is_binary_installed():
+            return CollectorRunResult(
+                collector_name=self.name,
+                region=self.region,
+                status=CollectorStatus.SKIPPED_MISSING_DEPENDENCY,
+                duration_ms=0.0,
+                message=(
+                    f"未检测到本地依赖：{self.required_binary}"
+                    f"（请执行 pip install {self.required_binary}）"
+                ),
+            )
+
         missing_keys = self.missing_env_vars(settings)
         if missing_keys:
             return CollectorRunResult(
@@ -75,6 +102,15 @@ class BaseCollector(ABC):
                 status=CollectorStatus.SKIPPED_MISSING_KEY,
                 duration_ms=0.0,
                 message=f"未配置必需密钥：{', '.join(missing_keys)}",
+            )
+
+        if self.required_any_env_vars and not self.has_any_required_env_vars(settings):
+            return CollectorRunResult(
+                collector_name=self.name,
+                region=self.region,
+                status=CollectorStatus.SKIPPED_MISSING_KEY,
+                duration_ms=0.0,
+                message=f"未配置任一可用密钥：{' / '.join(self.required_any_env_vars)}",
             )
 
         started = time.perf_counter()

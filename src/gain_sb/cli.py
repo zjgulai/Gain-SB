@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import imaplib
+import json
 import platform
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 import httpx
 import typer
@@ -24,9 +27,14 @@ from gain_sb.models import (
     AuditTarget,
     ExposureFinding,
     ExposureRegion,
+    RegisteredService,
     ScanReport,
 )
 from gain_sb.modules.dork_builder import build_passive_dorks
+from gain_sb.modules.imap_audit import (
+    audit_mailbox_registrations,
+    cross_check_breached_domains,
+)
 from gain_sb.modules.phone_meta import analyze_phone
 
 app = typer.Typer(
@@ -74,6 +82,10 @@ def _build_http_client(settings: Settings) -> httpx.AsyncClient:
         headers={"User-Agent": f"Gain-SB/{__version__}"},
         follow_redirects=True,
     )
+
+
+def _get_imap_factory() -> Callable[[str, int], Any]:
+    return imaplib.IMAP4_SSL
 
 
 def _split_csv(value: str | None) -> list[str] | None:
@@ -325,13 +337,13 @@ def quick_check(
 
 @app.command("config-check")
 def config_check() -> None:
-    """检查全部 9 个官方 API 采集器的就绪状态与脱敏密钥配置。"""
+    """检查全部内置采集器的就绪状态、本地依赖与脱敏密钥配置。"""
     console = Console(width=140)
     settings = _load_settings()
     collectors = build_default_collectors()
 
     table = Table(
-        title=f"Gain-SB v{__version__} 采集器与密钥配置检查",
+        title=f"Gain-SB v{__version__} 采集器与密钥配置检查（共 {len(collectors)} 个）",
         show_header=True,
         show_lines=True,
         header_style="bold cyan",
@@ -340,19 +352,35 @@ def config_check() -> None:
     table.add_column("采集器", no_wrap=True)
     table.add_column("区域", no_wrap=True)
     table.add_column("就绪状态", no_wrap=True)
-    table.add_column("密钥要求 / 脱敏预览", ratio=1, overflow="fold")
+    table.add_column("密钥/依赖要求与脱敏预览", ratio=1, overflow="fold")
 
     for collector in collectors:
-        if collector.required_env_vars:
+        key_lines: list[str] = []
+        if collector.required_binary:
+            if collector.is_binary_installed():
+                status = "本地依赖就绪"
+                key_lines.append(f"二进制 {collector.required_binary}: 已安装")
+            else:
+                status = f"缺本地依赖 ({collector.required_binary})"
+                key_lines.append(
+                    f"需安装 {collector.required_binary}: pip install {collector.required_binary}"
+                )
+        elif collector.required_env_vars:
             missing = collector.missing_env_vars(settings)
             status = "就绪" if not missing else "缺必需 Key"
-            key_lines = [
+            key_lines.extend(
                 f"{var} (必需): {mask_secret(settings.get_env_value(var))}"
                 for var in collector.required_env_vars
-            ]
+            )
+        elif collector.required_any_env_vars:
+            status = "就绪" if collector.has_any_required_env_vars(settings) else "需任一 Key"
+            key_lines.extend(
+                f"{var} (任一必需): {mask_secret(settings.get_env_value(var))}"
+                for var in collector.required_any_env_vars
+            )
         else:
             status = "免 Key 就绪"
-            key_lines = ["免 Key（可直接运行）"]
+            key_lines.append("免 Key（可直接运行）")
 
         for opt_var in collector.optional_env_vars:
             key_lines.append(
@@ -383,6 +411,7 @@ def scan(
     email: Annotated[str | None, typer.Option("--email", help="本人邮箱")] = None,
     username: Annotated[str | None, typer.Option("--username", help="本人常用网名或账号 ID")] = None,
     domain: Annotated[str | None, typer.Option("--domain", help="本人持有域名")] = None,
+    ip: Annotated[str | None, typer.Option("--ip", help="本人公网 IP（IPv4/IPv6）")] = None,
     default_region: Annotated[
         str, typer.Option("--default-region", help="无国家码手机号的默认解析区域")
     ] = "CN",
@@ -410,6 +439,7 @@ def scan(
             email=email,
             username=username,
             domain=domain,
+            ip=ip,
         )
     except ValidationError as exc:
         console.print("[bold red]输入参数校验失败：[/bold red]")
@@ -505,3 +535,151 @@ def check_password() -> None:
         )
     else:
         console.print("[green]未命中：[/green]该密码未出现在 HIBP 公开泄露密码库中。")
+
+
+def _mask_mailbox_user(user: str) -> str:
+    try:
+        return AuditTarget(email=user).masked_summary()
+    except ValidationError:
+        return "user=***"
+
+
+def _render_imap_markdown_report(
+    masked_user: str, folder: str, services: list[RegisteredService]
+) -> str:
+    timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    lines = [
+        "# Gain-SB 本地只读邮箱隐形账号审计报告",
+        "",
+        f"- 生成时间：{timestamp}",
+        f"- 工具版本：Gain-SB {__version__}",
+        f"- 脱敏账号：{masked_user}",
+        f"- 审计目录：{folder}（readonly=True，仅解析邮件头，未下载正文）",
+        "",
+        "| 首次时间 | 最近时间 | 平台域名 | 邮件数 | 分类 | 泄露交集风险 |",
+        "| --- | --- | --- | --- | --- | --- |",
+    ]
+    for svc in services:
+        cats = ", ".join(svc.matched_categories) if svc.matched_categories else "-"
+        breaches = ", ".join(svc.breach_hits) if svc.breach_hits else "-"
+        lines.append(
+            f"| {svc.first_seen or '-'} | {svc.last_seen or '-'} | `{svc.domain}` | "
+            f"{svc.email_count} | {_escape_md_cell(cats)} | {_escape_md_cell(breaches)} |"
+        )
+    lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+@app.command("imap-audit")
+def imap_audit(
+    host: Annotated[str | None, typer.Option("--host", help="IMAP 服务器地址（留空读取 .env IMAP_HOST）")] = None,
+    port: Annotated[int | None, typer.Option("--port", help="IMAP SSL 端口（默认读取 IMAP_PORT 或 993）")] = None,
+    user: Annotated[str | None, typer.Option("--user", help="邮箱账号（留空读取 .env IMAP_USER）")] = None,
+    folder: Annotated[str, typer.Option("--folder", help="待审计邮箱目录")] = "INBOX",
+    limit: Annotated[int, typer.Option("--limit", help="仅遍历最近 N 封邮件头")] = 500,
+    breach_domains: Annotated[
+        str | None, typer.Option("--breach-domains", help="可选已知泄露域名列表（逗号分隔，用于本地交叉标红）")
+    ] = None,
+    out: Annotated[
+        Path | None, typer.Option("--out", help="可选导出 .md 或 .json 报告路径（相对路径默认写入 reports/）")
+    ] = None,
+) -> None:
+    """以只读模式仅解析本地邮件头，还原历史注册过的平台清单（数据不出本机）。"""
+    console = Console(width=140)
+    settings = _load_settings()
+    resolved_host = (host or settings.imap_host or "").strip()
+    resolved_port = port if port is not None else settings.imap_port
+    resolved_user = (user or settings.imap_user or "").strip()
+
+    if not resolved_host or not resolved_user:
+        console.print(
+            "[bold red]缺少 IMAP 服务器或账号信息，请通过 --host/--user 或 .env 中的 IMAP_HOST/IMAP_USER 配置。[/bold red]"
+        )
+        raise typer.Exit(code=2)
+
+    resolved_password = settings.imap_password
+    if not resolved_password:
+        resolved_password = typer.prompt(
+            "请输入邮箱授权码/应用专用密码（输入不可见）", hide_input=True
+        )
+    if not resolved_password:
+        console.print("[bold yellow]授权码为空，已取消审计。[/bold yellow]")
+        raise typer.Exit(code=1)
+
+    try:
+        services = audit_mailbox_registrations(
+            host=resolved_host,
+            port=resolved_port,
+            user=resolved_user,
+            password=resolved_password,
+            folder=folder,
+            limit=limit,
+            imap_factory=_get_imap_factory(),
+        )
+    except Exception as exc:
+        console.print(f"[bold red]IMAP 只读审计失败：[/bold red]{type(exc).__name__}")
+        raise typer.Exit(code=2) from exc
+
+    breach_list = _split_csv(breach_domains)
+    if breach_list:
+        services = cross_check_breached_domains(services, set(breach_list))
+
+    masked_user = _mask_mailbox_user(resolved_user)
+    console.print(
+        Panel(
+            f"脱敏账号：{masked_user}\n"
+            f"目录：{folder} (readonly=True) | 还原服务域名：{len(services)} 个（未下载任何邮件正文）",
+            title=f"Gain-SB v{__version__} 本地只读邮箱隐形账号审计",
+            border_style="blue",
+        )
+    )
+
+    table = Table(
+        title="历史注册平台清单",
+        show_header=True,
+        show_lines=True,
+        header_style="bold cyan",
+        expand=True,
+    )
+    table.add_column("首次时间", no_wrap=True)
+    table.add_column("平台域名", no_wrap=True)
+    table.add_column("邮件数", no_wrap=True)
+    table.add_column("分类", ratio=1, overflow="fold")
+    table.add_column("泄露交集风险", ratio=1, overflow="fold")
+
+    for svc in services:
+        risk_cell = (
+            f"[bold red]命中: {', '.join(svc.breach_hits)}[/bold red]"
+            if svc.breach_hits
+            else "-"
+        )
+        table.add_row(
+            svc.first_seen or "-",
+            svc.domain,
+            str(svc.email_count),
+            ", ".join(svc.matched_categories) or "-",
+            risk_cell,
+        )
+    console.print(table)
+
+    if out is not None:
+        resolved_out = _resolve_report_path(out)
+        resolved_out.parent.mkdir(parents=True, exist_ok=True)
+        if resolved_out.suffix.lower() == ".json":
+            payload = {
+                "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "version": __version__,
+                "account_masked": masked_user,
+                "folder": folder,
+                "services": [svc.model_dump() for svc in services],
+            }
+            resolved_out.write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+        else:
+            resolved_out.write_text(
+                _render_imap_markdown_report(masked_user, folder, services),
+                encoding="utf-8",
+            )
+        console.print(f"[green]脱敏邮箱审计清单已保存：[/green]{resolved_out}")

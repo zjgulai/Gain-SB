@@ -10,23 +10,58 @@ from typing import Any
 from dotenv import dotenv_values
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+DEFAULT_CN_ENT_API_URL = "https://open.api.tianyancha.com/services/open/search/2.0"
+
 ENV_TO_FIELD: dict[str, str] = {
     "GITHUB_TOKEN": "github_token",
     "HIBP_API_KEY": "hibp_api_key",
     "SERPER_API_KEY": "serper_api_key",
     "SERPAPI_API_KEY": "serpapi_api_key",
     "BOCHA_API_KEY": "bocha_api_key",
+    "IPQS_API_KEY": "ipqs_api_key",
+    "DEHASHED_API_KEY": "dehashed_api_key",
+    "OSINT_INDUSTRIES_API_KEY": "osint_industries_api_key",
+    "SHODAN_API_KEY": "shodan_api_key",
+    "LEAKIX_API_KEY": "leakix_api_key",
+    "URLSCAN_API_KEY": "urlscan_api_key",
+    "CN_ENT_API_TOKEN": "cn_ent_api_token",
+    "CN_ENT_API_URL": "cn_ent_api_url",
+    "IMAP_HOST": "imap_host",
+    "IMAP_PORT": "imap_port",
+    "IMAP_USER": "imap_user",
+    "IMAP_PASSWORD": "imap_password",
+    "MAIGRET_TOP_SITES": "maigret_top_sites",
+    "MAIGRET_TIMEOUT": "maigret_timeout",
     "GAIN_SB_TIMEOUT": "timeout",
     "GAIN_SB_CONCURRENCY": "concurrency",
 }
 
-_SECRET_FIELDS = (
+_OPTIONAL_STR_FIELDS = (
     "github_token",
     "hibp_api_key",
     "serper_api_key",
     "serpapi_api_key",
     "bocha_api_key",
+    "ipqs_api_key",
+    "dehashed_api_key",
+    "osint_industries_api_key",
+    "shodan_api_key",
+    "leakix_api_key",
+    "urlscan_api_key",
+    "cn_ent_api_token",
+    "imap_host",
+    "imap_user",
+    "imap_password",
 )
+
+_DEFAULTED_ENV_FIELDS = {
+    "cn_ent_api_url",
+    "imap_port",
+    "maigret_top_sites",
+    "maigret_timeout",
+    "timeout",
+    "concurrency",
+}
 
 
 def mask_secret(value: str | None) -> str:
@@ -51,6 +86,20 @@ class Settings(BaseModel):
     serper_api_key: str | None = None
     serpapi_api_key: str | None = None
     bocha_api_key: str | None = None
+    ipqs_api_key: str | None = None
+    dehashed_api_key: str | None = None
+    osint_industries_api_key: str | None = None
+    shodan_api_key: str | None = None
+    leakix_api_key: str | None = None
+    urlscan_api_key: str | None = None
+    cn_ent_api_token: str | None = None
+    cn_ent_api_url: str = DEFAULT_CN_ENT_API_URL
+    imap_host: str | None = None
+    imap_port: int = Field(default=993, ge=1, le=65535)
+    imap_user: str | None = None
+    imap_password: str | None = None
+    maigret_top_sites: int = Field(default=100, ge=1, le=3000)
+    maigret_timeout: int = Field(default=10, ge=1, le=120)
     timeout: float = Field(default=15.0, gt=0.0, le=120.0)
     concurrency: int = Field(default=6, ge=1, le=32)
 
@@ -66,23 +115,38 @@ class Settings(BaseModel):
             if env_path.is_file():
                 for env_key, raw_val in dotenv_values(env_path).items():
                     field = ENV_TO_FIELD.get(env_key)
-                    if field is not None and raw_val is not None:
-                        merged[field] = raw_val
+                    if field is None or raw_val is None:
+                        continue
+                    if field in _DEFAULTED_ENV_FIELDS and not str(raw_val).strip():
+                        continue
+                    merged[field] = raw_val
 
         source_env = os.environ if _environ is None else _environ
         for env_key, field in ENV_TO_FIELD.items():
-            if env_key in source_env:
-                merged[field] = source_env[env_key]
+            if env_key not in source_env:
+                continue
+            raw_val = source_env[env_key]
+            if field in _DEFAULTED_ENV_FIELDS and not str(raw_val).strip():
+                continue
+            merged[field] = raw_val
 
         merged.update(data)
         super().__init__(**merged)
 
-    @field_validator(*_SECRET_FIELDS, mode="before")
+    @field_validator(*_OPTIONAL_STR_FIELDS, mode="before")
     @classmethod
-    def _clean_secret(cls, value: object) -> object:
+    def _clean_optional_str(cls, value: object) -> object:
         if isinstance(value, str):
             cleaned = value.strip()
             return cleaned or None
+        return value
+
+    @field_validator("cn_ent_api_url", mode="before")
+    @classmethod
+    def _clean_url(cls, value: object) -> object:
+        if isinstance(value, str):
+            cleaned = value.strip()
+            return cleaned or DEFAULT_CN_ENT_API_URL
         return value
 
     @classmethod
